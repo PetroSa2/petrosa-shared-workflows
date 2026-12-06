@@ -370,6 +370,27 @@ jobs:
           tags: |
             type=raw,value=${{ steps.version.outputs.version }}
 
+      # Refuse to overwrite an existing tag. A "Re-run all jobs" keeps the run
+      # number and sha, so it would rebuild and replace the image under the
+      # same tag. shortcut: a rebuild is never byte-identical, so an existing
+      # tag always fails here; no same-digest pass until builds are reproducible.
+      - name: Refuse to overwrite an existing image tag
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            if out=$(docker buildx imagetools inspect "$tag" 2>&1); then
+              digest=$(echo "$out" | sed -n 's/^Digest:[[:space:]]*//p' | head -n1)
+              echo "::error::Image tag $tag already exists (digest ${digest:-unknown}). Refusing to overwrite it. Push a new commit to get a new tag."
+              exit 1
+            elif echo "$out" | grep -qi 'not found'; then
+              echo "Tag $tag is free."
+            else
+              echo "::error::Could not check whether $tag exists; refusing to push."
+              exit 1
+            fi
+          done
+
       - name: Build and push Docker image
         id: build
         uses: docker/build-push-action@v7
