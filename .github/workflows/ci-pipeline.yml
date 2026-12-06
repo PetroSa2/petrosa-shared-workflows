@@ -35,6 +35,11 @@ on:
         type: boolean
         required: false
         default: false
+      image-tag:
+        description: 'Only for callers that set skip-docker-build: the tag their own job pushes. When set, the tag guard checks image-name:image-tag (after a Docker Hub login) and fails if it exists; when empty the build-and-push job is skipped, as before.'
+        type: string
+        required: false
+        default: ''
       pytest-extra-args:
         type: string
         required: false
@@ -48,6 +53,12 @@ on:
       dockerhub-username:
         required: false
       dockerhub-token:
+        required: false
+      # What a caller holds when it uses `secrets: inherit`: GitHub secret names
+      # cannot contain hyphens, so the two names above are empty in that case.
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
         required: false
       CODECOV_TOKEN:
         required: false
@@ -313,7 +324,7 @@ jobs:
           sarif_file: 'trivy-results.sarif'
 
   # =============================================================================
-  # Stage 4: DOCKER BUILD - Only runs if security scan passes (fail early!)
+  # Stage 4: IMAGE TAG GUARD and optional Docker build
   # =============================================================================
   build-and-push:
     name: Build & Push
@@ -322,11 +333,14 @@ jobs:
     # 40m: a stuck buildx/push should self-terminate rather than idle for hours
     # and pin a scarce ARC slot (#1064).
     timeout-minutes: 40
-    if: ${{ inputs.skip-docker-build != true && needs.security-scan.result == 'success' }}
+    # With skip-docker-build the job runs only when the caller names the tag
+    # its own job pushes (image-tag): the guard has to check that tag, not the
+    # one generated here, which nothing pushes.
+    if: ${{ needs.security-scan.result == 'success' && (inputs.skip-docker-build != true || inputs.image-tag != '') }}
 
     outputs:
-      image-url: ${{ steps.meta.outputs.tags }}
-      version: ${{ steps.version.outputs.version }}
+      image-url: ${{ inputs.skip-docker-build != true && steps.meta.outputs.tags || '' }}
+      version: ${{ inputs.skip-docker-build != true && steps.version.outputs.version || '' }}
       digest: ${{ steps.build.outputs.digest }}
 
     steps:
@@ -351,6 +365,7 @@ jobs:
           echo "Build version: $VERSION"
 
       - name: Set up QEMU
+        if: inputs.skip-docker-build != true
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
@@ -359,8 +374,8 @@ jobs:
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.dockerhub-username }}
-          password: ${{ secrets.dockerhub-token }}
+          username: ${{ secrets.DOCKERHUB_USERNAME || secrets.dockerhub-username }}
+          password: ${{ secrets.DOCKERHUB_TOKEN || secrets.dockerhub-token }}
 
       - name: Extract metadata
         id: meta
@@ -370,8 +385,76 @@ jobs:
           tags: |
             type=raw,value=${{ steps.version.outputs.version }}
 
+      # Refuse to overwrite an existing tag. A "Re-run all jobs" keeps the run
+      # number and sha, so it would rebuild and replace the image under the
+      # same tag. shortcut: a rebuild is never byte-identical, so an existing
+      # tag always fails here; no same-digest pass until builds are reproducible.
+      # How a tag is judged: `imagetools inspect` exiting 0 means it exists. On a
+      # non-zero exit the registry's own HTTP answer decides (404 free, 200
+      # exists, anything else is an error and fails closed); the CLI's wording is
+      # never parsed, because it differs between versions and registries.
+      - name: Refuse to overwrite an existing image tag
+        env:
+          TAGS: ${{ inputs.skip-docker-build != true && steps.meta.outputs.tags || format('{0}:{1}', inputs.image-name, inputs.image-tag) }}
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME || secrets.dockerhub-username }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN || secrets.dockerhub-token }}
+        # Inline on purpose: a caller job checks out the caller repo, so no
+        # file of this repository exists in its workspace.
+        run: |
+          set -euo pipefail
+          accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+          # curl with the Docker Hub credentials read from a config stream, so
+          # they never appear in the process arguments or the log.
+          hub_curl() {
+            if [[ -n "${DH_USER:-}" && -n "${DH_TOKEN:-}" ]]; then
+              curl --config <(printf 'user = "%s:%s"\n' "$DH_USER" "$DH_TOKEN") "$@"
+            else
+              curl "$@"
+            fi
+          }
+          # Prints the registry's HTTP status for one tag (000 when unreachable).
+          registry_status() {
+            local repo="$1" ref="$2" token code
+            token=$(hub_curl -sS -m 20 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull" 2>/dev/null \
+              | sed -n 's/.*"token":"\([^"]*\)".*/\1/p') || true
+            if [[ -z "$token" ]]; then echo 000; return; fi
+            code=$(curl -sS -o /dev/null -I -m 20 -w '%{http_code}' \
+              -H "Authorization: Bearer $token" -H "Accept: $accept" \
+              "https://registry-1.docker.io/v2/${repo}/manifests/${ref}" 2>/dev/null) || code=000
+            echo "$code"
+          }
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            if output=$(docker buildx imagetools inspect "$tag" 2>&1); then
+              digest=$(printf '%s\n' "$output" | sed -n 's/^Digest:[[:space:]]*//p' | head -n1)
+              echo "::error::Image tag $tag already exists (digest ${digest:-unknown}). Refusing to overwrite it. Push a new commit to get a new tag."
+              exit 1
+            fi
+            repo="${tag%:*}"
+            ref="${tag##*:}"
+            repo="${repo#docker.io/}"
+            repo="${repo#index.docker.io/}"
+            first="${repo%%/*}"
+            if [[ "$repo" == */* && ( "$first" == *.* || "$first" == *:* ) ]]; then
+              echo "::error::Cannot check $tag: only Docker Hub is supported by this guard; refusing to push."
+              exit 1
+            fi
+            [[ "$repo" == */* ]] || repo="library/$repo"
+            status=$(registry_status "$repo" "$ref")
+            case "$status" in
+              404) echo "Tag $tag is free." ;;
+              200)
+                echo "::error::Image tag $tag already exists. Refusing to overwrite it. Push a new commit to get a new tag."
+                exit 1 ;;
+              *)
+                echo "::error::Could not check whether $tag exists (registry answered $status); refusing to push."
+                exit 1 ;;
+            esac
+          done <<< "$TAGS"
+
       - name: Build and push Docker image
         id: build
+        if: inputs.skip-docker-build != true
         uses: docker/build-push-action@v7
         with:
           context: .

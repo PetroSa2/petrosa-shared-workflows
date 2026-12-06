@@ -31,6 +31,32 @@ jobs:
 - `coverage-threshold` (optional, default: `40`): Min coverage %
 - `skip-lint`, `skip-test`, `skip-security`, `skip-docker-build` (optional booleans)
 
+## Image tag guard
+
+Before pushing, the `build-and-push` job checks the registry. If the tag
+(`vX-r<run>-<sha7>`) already exists, the job fails and nothing is pushed, so a
+CI "Re-run all jobs" cannot replace a published image. Push a new commit to get
+a new tag.
+
+How a tag is judged: `docker buildx imagetools inspect` exiting 0 means the tag
+exists. On a non-zero exit the Docker Hub registry API decides: HTTP 404 means
+the tag is free, 200 means it exists, and anything else (401, 403, 429, 5xx, no
+answer) fails the job, so a registry problem never lets a push through. The
+CLI's error wording is not parsed. Only Docker Hub tags are supported; any
+other registry fails closed. The Docker Hub credentials are used when present
+and never printed.
+
+Callers that set `skip-docker-build: true` push their image from their own
+workflow, so the tag generated here is never pushed. For them the job is
+skipped, as before, unless they also pass `image-tag`: the tag their own job
+pushes. Then the guard logs in with the same Docker Hub secrets as the build
+step and checks `image-name:image-tag`. A caller that uses `secrets: inherit`
+supplies them as `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (GitHub secret names
+cannot contain hyphens); a caller that maps secrets explicitly can still pass
+`dockerhub-username` and `dockerhub-token`. The build stays
+skipped and its outputs stay empty. The input is optional; without it nothing
+changes for a caller.
+
 ## Job timeouts
 
 Every job in `ci-pipeline.yml` and `validate.yml` has an explicit

@@ -64,5 +64,5 @@ jobs:
 
       - name: pytest
         run: |
-          python3 -m pip install --quiet pytest
+          python3 -m pip install --quiet pytest pyyaml
           python3 -m pytest tests -q
