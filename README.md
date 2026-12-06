@@ -36,7 +36,10 @@ jobs:
 Before pushing, the `build-and-push` job checks the registry. If the tag
 (`vX-r<run>-<sha7>`) already exists, the job fails and nothing is pushed, so a
 CI "Re-run all jobs" cannot replace a published image. Push a new commit to get
-a new tag. Inputs and outputs are unchanged.
+a new tag. The check also runs when `skip-docker-build` is true, using the
+caller-provided `image-name` and the same generated tag; the build remains
+skipped and its outputs remain empty. Registry errors fail closed. Inputs and
+outputs are unchanged.
 
 ## Job timeouts
 
