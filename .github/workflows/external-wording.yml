@@ -29,12 +29,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout the repository with history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Checkout the shared checks
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: PetroSa2/petrosa-shared-workflows
           ref: ${{ inputs.shared-ref }}
