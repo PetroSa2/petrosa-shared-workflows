@@ -1,0 +1,109 @@
+name: Guard and promote image tag
+description: Promote a candidate image only when the final tag is missing or already has the same digest.
+inputs:
+  image:
+    description: Image repository without a tag, for example yurisa2/petrosa-cio
+    required: true
+  candidate-tag:
+    description: Unique tag that already contains the image to promote
+    required: true
+  target-tag:
+    description: Final tag to create or verify
+    required: true
+  registry-username:
+    description: Optional Docker Hub username for the registry existence check
+    required: false
+    default: ''
+  registry-token:
+    description: Optional Docker Hub token for the registry existence check
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Compare and promote image digest
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        CANDIDATE_TAG: ${{ inputs.candidate-tag }}
+        TARGET_TAG: ${{ inputs.target-tag }}
+        REGISTRY_USERNAME: ${{ inputs.registry-username }}
+        REGISTRY_TOKEN: ${{ inputs.registry-token }}
+      run: |
+        set -euo pipefail
+
+        fail() {
+          echo "::error::$1"
+          exit 1
+        }
+
+        [[ -n "$IMAGE" && -n "$CANDIDATE_TAG" && -n "$TARGET_TAG" ]] || fail "image, candidate-tag, and target-tag are required"
+        [[ "$CANDIDATE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || fail "candidate-tag is not a valid image tag"
+        [[ "$TARGET_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || fail "target-tag is not a valid image tag"
+        [[ "$IMAGE" != *:* ]] || fail "image must not include a tag or digest"
+        [[ "$IMAGE" != *[[:space:]]* ]] || fail "image must not contain whitespace"
+        [[ "$IMAGE" != *://* ]] || fail "image must be a Docker image name, not a URL"
+
+        repo="$IMAGE"
+        case "$repo" in
+          docker.io/*) repo="${repo#docker.io/}" ;;
+          index.docker.io/*) repo="${repo#index.docker.io/}" ;;
+          */*)
+            first="${repo%%/*}"
+            if [[ "$first" == *.* || "$first" == *:* ]]; then
+              fail "only Docker Hub repositories are supported"
+            fi
+            ;;
+        esac
+        [[ "$repo" == */* ]] || repo="library/$repo"
+
+        candidate_ref="$IMAGE:$CANDIDATE_TAG"
+        target_ref="$IMAGE:$TARGET_TAG"
+        candidate_output=$(docker buildx imagetools inspect "$candidate_ref" 2>&1) \
+          || fail "candidate image $candidate_ref cannot be inspected"
+        candidate_digest=$(printf '%s\n' "$candidate_output" | sed -n 's/^Digest:[[:space:]]*//p' | head -n 1)
+        [[ "$candidate_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "candidate image $candidate_ref returned no valid digest"
+
+        registry_status() {
+          local token code
+          if [[ -n "$REGISTRY_USERNAME" && -n "$REGISTRY_TOKEN" ]]; then
+            token=$(curl --config <(printf 'user = "%s:%s"\n' "$REGISTRY_USERNAME" "$REGISTRY_TOKEN") \
+              -fsS -m 20 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull" 2>/dev/null \
+              | sed -n 's/.*"token":"\([^"]*\)".*/\1/p') || true
+          elif [[ -z "$REGISTRY_USERNAME" && -z "$REGISTRY_TOKEN" ]]; then
+            token=$(curl -fsS -m 20 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull" 2>/dev/null \
+              | sed -n 's/.*"token":"\([^"]*\)".*/\1/p') || true
+          else
+            fail "registry-username and registry-token must be supplied together"
+          fi
+          [[ -n "${token:-}" ]] || { echo 000; return; }
+          code=$(curl -sS -o /dev/null -I -m 20 -w '%{http_code}' \
+            -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://registry-1.docker.io/v2/${repo}/manifests/${TARGET_TAG}" 2>/dev/null) || code=000
+          echo "$code"
+        }
+
+        if target_output=$(docker buildx imagetools inspect "$target_ref" 2>&1); then
+          target_digest=$(printf '%s\n' "$target_output" | sed -n 's/^Digest:[[:space:]]*//p' | head -n 1)
+          [[ "$target_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "target image $target_ref returned no valid digest"
+          if [[ "$target_digest" == "$candidate_digest" ]]; then
+            echo "Image tag $target_ref already has candidate digest $candidate_digest; no promotion needed."
+            exit 0
+          fi
+          fail "image tag $target_ref already has different digest $target_digest; refusing to overwrite it with $candidate_digest"
+        fi
+
+        status=$(registry_status)
+        case "$status" in
+          404) echo "Image tag $target_ref is missing; candidate may be promoted." ;;
+          200) fail "image tag $target_ref exists but imagetools could not inspect it; refusing to promote" ;;
+          *) fail "could not confirm whether $target_ref exists (registry answered $status); refusing to promote" ;;
+        esac
+
+        docker buildx imagetools create --prefer-index=false --tag "$target_ref" "$candidate_ref"
+        promoted_output=$(docker buildx imagetools inspect "$target_ref" 2>&1) \
+          || fail "promotion completed but $target_ref cannot be inspected"
+        promoted_digest=$(printf '%s\n' "$promoted_output" | sed -n 's/^Digest:[[:space:]]*//p' | head -n 1)
+        [[ "$promoted_digest" == "$candidate_digest" ]] || fail "promoted tag $target_ref has digest ${promoted_digest:-unknown}, expected $candidate_digest"
+        echo "Promoted $candidate_ref to $target_ref at $candidate_digest."
