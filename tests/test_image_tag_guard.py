@@ -1,6 +1,7 @@
 """Tests for the image tag guard: registry outcomes, log handling and wiring."""
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -191,3 +192,38 @@ def test_skip_build_callers_check_their_own_tag_and_log_in() -> None:
     declared = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))[True]["workflow_call"]
     assert declared["inputs"]["image-tag"]["default"] == ""
     assert declared["inputs"]["image-tag"]["required"] is False
+
+
+def _secret_names(expression: str) -> list[str]:
+    return re.findall(r"secrets\.([A-Za-z0-9_-]+)", expression)
+
+
+def test_guard_reads_the_secrets_the_login_step_reads() -> None:
+    login = step("Log in to Docker Hub")["with"]
+    env = step(GUARD)["env"]
+    # One source of truth: the guard's credentials are the login step's.
+    assert env["DH_USER"] == login["username"]
+    assert env["DH_TOKEN"] == login["password"]
+
+
+def test_login_secret_names_exist_for_callers_that_use_inherit() -> None:
+    login = step("Log in to Docker Hub")["with"]
+    # GitHub secret names cannot contain hyphens, so a caller using
+    # `secrets: inherit` can only hold the underscore names; at least one name
+    # each credential reads must be a name that can exist.
+    valid = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    for field, org_name in (("username", "DOCKERHUB_USERNAME"), ("password", "DOCKERHUB_TOKEN")):
+        names = _secret_names(login[field])
+        assert org_name in names, (field, names)
+        assert any(valid.fullmatch(n) for n in names), (field, names)
+    # The names callers that map secrets explicitly use keep working.
+    assert "dockerhub-username" in _secret_names(login["username"])
+    assert "dockerhub-token" in _secret_names(login["password"])
+
+
+def test_workflow_declares_both_secret_spellings_as_optional() -> None:
+    declared = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))[True]["workflow_call"][
+        "secrets"
+    ]
+    for name in ("dockerhub-username", "dockerhub-token", "DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"):
+        assert declared[name]["required"] is False, name

@@ -49,8 +49,11 @@ and never printed.
 Callers that set `skip-docker-build: true` push their image from their own
 workflow, so the tag generated here is never pushed. For them the job is
 skipped, as before, unless they also pass `image-tag`: the tag their own job
-pushes. Then the guard logs in with the same `dockerhub-username` and
-`dockerhub-token` secrets and checks `image-name:image-tag`. The build stays
+pushes. Then the guard logs in with the same Docker Hub secrets as the build
+step and checks `image-name:image-tag`. A caller that uses `secrets: inherit`
+supplies them as `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (GitHub secret names
+cannot contain hyphens); a caller that maps secrets explicitly can still pass
+`dockerhub-username` and `dockerhub-token`. The build stays
 skipped and its outputs stay empty. The input is optional; without it nothing
 changes for a caller.
 
