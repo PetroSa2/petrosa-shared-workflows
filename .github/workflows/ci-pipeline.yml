@@ -49,6 +49,11 @@ on:
         type: boolean
         required: false
         default: false
+      mypy-ratchet:
+        description: 'Enforce the caller repository’s .github/mypy-baseline.txt error-count baseline. Opt in only after measuring and committing that file.'
+        type: boolean
+        required: false
+        default: false
     secrets:
       dockerhub-username:
         required: false
@@ -141,6 +146,7 @@ jobs:
       - name: Run Mypy
         shell: bash
         continue-on-error: true
+        if: inputs.mypy-ratchet != true
         run: |
           source .venv/bin/activate
           mypy . || {
@@ -220,6 +226,52 @@ jobs:
           pip install -r requirements.txt
           pip install -r requirements-dev.txt || true
           pip install -e . || true
+
+      # Run in the fully installed caller environment so the count is stable for
+      # that repository. Opt-in callers commit .github/mypy-baseline.txt with
+      # the measured number of known errors; absent baselines fail closed.
+      - name: Enforce Mypy baseline
+        if: inputs.mypy-ratchet == true
+        shell: bash
+        env:
+          MYPY_BASELINE_FILE: .github/mypy-baseline.txt
+        run: |
+          set -euo pipefail
+          baseline_file="$MYPY_BASELINE_FILE"
+          if [ ! -f "$baseline_file" ]; then
+            echo "::error::Mypy ratchet enabled but $baseline_file is missing"
+            exit 1
+          fi
+          baseline="$(tr -d '[:space:]' < "$baseline_file")"
+          if ! [[ "$baseline" =~ ^[0-9]+$ ]]; then
+            echo "::error::Mypy baseline must contain one non-negative integer"
+            exit 1
+          fi
+
+          output_file="$(mktemp)"
+          trap 'rm -f "$output_file"' EXIT
+          mypy_bin="${MYPY_BIN:-.venv/bin/mypy}"
+          set +e
+          "$mypy_bin" . --no-error-summary >"$output_file" 2>&1
+          mypy_status=$?
+          set -e
+
+          error_count="$(grep -c ': error:' "$output_file" || true)"
+          if [ "$mypy_status" -gt 1 ] || { [ "$mypy_status" -ne 0 ] && [ "$error_count" -eq 0 ]; }; then
+            cat "$output_file"
+            echo "::error::Mypy could not complete (exit $mypy_status); refusing to pass the ratchet"
+            exit 1
+          fi
+          if [ "$error_count" -gt "$baseline" ]; then
+            cat "$output_file"
+            echo "::error::Mypy found $error_count errors; baseline is $baseline"
+            exit 1
+          fi
+          if [ "$error_count" -lt "$baseline" ]; then
+            echo "::notice::Mypy errors decreased from baseline $baseline to $error_count; lower .github/mypy-baseline.txt"
+          else
+            echo "Mypy error count matches baseline: $baseline"
+          fi
 
       - name: Cache pre-commit hook environments
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
