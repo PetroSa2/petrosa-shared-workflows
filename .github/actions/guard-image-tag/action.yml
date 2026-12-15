@@ -102,8 +102,20 @@ runs:
         esac
 
         docker buildx imagetools create --prefer-index=false --tag "$target_ref" "$candidate_ref"
-        promoted_output=$(docker buildx imagetools inspect "$target_ref" 2>&1) \
-          || fail "promotion completed but $target_ref cannot be inspected"
+        # The registry can lag about a second behind the push, so retry the inspect.
+        promoted_output=""
+        inspect_ok=false
+        for attempt in 1 2 3 4 5; do
+          if promoted_output=$(docker buildx imagetools inspect "$target_ref" 2>&1); then
+            inspect_ok=true
+            break
+          fi
+          [[ "$attempt" -eq 5 ]] || sleep 2
+        done
+        if [[ "$inspect_ok" != true ]]; then
+          printf '%s\n' "$promoted_output" >&2
+          fail "promotion completed but $target_ref cannot be inspected"
+        fi
         promoted_digest=$(printf '%s\n' "$promoted_output" | sed -n 's/^Digest:[[:space:]]*//p' | head -n 1)
         [[ "$promoted_digest" == "$candidate_digest" ]] || fail "promoted tag $target_ref has digest ${promoted_digest:-unknown}, expected $candidate_digest"
         echo "Promoted $candidate_ref to $target_ref at $candidate_digest."
