@@ -70,6 +70,15 @@ if [[ "$1 $2 $3" == "buildx imagetools inspect" ]]; then
         echo 'ERROR: not found' >&2
         exit 1
       fi
+      if [[ -n "${PROMOTED_FAILS:-}" ]]; then
+        n=$(cat "$PROMOTED_FILE" 2>/dev/null || true)
+        n=${n:-0}
+        if (( n < PROMOTED_FAILS )); then
+          echo $((n + 1)) > "$PROMOTED_FILE"
+          echo 'ERROR: manifest lag' >&2
+          exit 1
+        fi
+      fi
       emit "$ref" "${PROMOTED_DIGEST:-$CANDIDATE_DIGEST}"
       exit 0
     fi
@@ -96,6 +105,10 @@ if [[ "$1 $2 $3" == "buildx imagetools create" ]]; then
 fi
 echo "unexpected docker arguments: $*" >&2
 exit 2
+"""
+
+SLEEP_STUB = r"""#!/usr/bin/env bash
+printf 'sleep %s\n' "$*" >> "$CALL_LOG"
 """
 
 CURL_STUB = r"""#!/usr/bin/env bash
@@ -154,7 +167,7 @@ def run_guard(
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, body in (("docker", DOCKER_STUB), ("curl", CURL_STUB)):
+    for name, body in (("docker", DOCKER_STUB), ("curl", CURL_STUB), ("sleep", SLEEP_STUB)):
         path = bin_dir / name
         path.write_text(body, encoding="utf-8")
         path.chmod(0o755)
@@ -295,6 +308,41 @@ def test_a_promoted_tag_that_cannot_be_inspected_fails(tmp_path: Path) -> None:
     run = run_guard(tmp_path, target_mode="missing", PROMOTED_MODE="fail")
     assert run.result.returncode == 1, (run.result.stdout, run.result.stderr)
     assert "promotion completed but" in run.result.stdout
+    assert "Promoted " not in run.result.stdout
+
+
+def _inspects_of_target(run: Run) -> int:
+    return sum(
+        1
+        for c in run.calls
+        if c.startswith("buildx imagetools inspect") and c.endswith(":v1.0.0-r42-abcdef0")
+    )
+
+
+def test_a_lagging_registry_is_retried_until_the_tag_is_visible(tmp_path: Path) -> None:
+    run = run_guard(tmp_path, target_mode="missing", PROMOTED_FAILS="4")
+    assert run.result.returncode == 0, (run.result.stdout, run.result.stderr)
+    assert "Promoted " in run.result.stdout
+    assert run.calls.count("sleep 2") == 4
+    assert _inspects_of_target(run) == 6  # one pre-check, four failures, one success
+
+
+def test_five_failed_inspects_print_the_error_and_fail(tmp_path: Path) -> None:
+    run = run_guard(tmp_path, target_mode="missing", PROMOTED_FAILS="5")
+    assert run.result.returncode == 1
+    assert "ERROR: manifest lag" in run.result.stderr
+    assert "promotion completed but" in run.result.stdout
+    assert run.calls.count("sleep 2") == 4
+    assert _inspects_of_target(run) == 6
+    assert "Promoted " not in run.result.stdout
+
+
+def test_a_different_digest_after_retries_is_still_refused(tmp_path: Path) -> None:
+    run = run_guard(
+        tmp_path, target_mode="missing", PROMOTED_FAILS="2", PROMOTED_DIGEST=OTHER_DIGEST
+    )
+    assert run.result.returncode == 1
+    assert "promoted tag" in run.result.stdout
     assert "Promoted " not in run.result.stdout
 
 
