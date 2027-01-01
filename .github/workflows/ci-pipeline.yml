@@ -164,10 +164,11 @@ jobs:
   # =============================================================================
   test:
     name: Test
-    # GitHub's own machines (#58): free for the public callers, and the three own runners stay free for rollouts.
-    # A private caller would pay for these minutes. The cache keys below carry runner.environment because .venv
-    # and the pre-commit environments hold absolute paths that differ between the two machine types.
-    runs-on: ubuntu-latest
+    # GitHub's own machines (#58), only for a caller that is public: free there, and the three own runners stay free
+    # for rollouts. Private, internal or unknown stays on the own runners, so this job can never cost money.
+    # Do not test `private == false`: a missing value equals false too. The cache keys below carry
+    # runner.environment because .venv and the pre-commit environments hold absolute paths that differ.
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || 'petrosa-org-runners' }}
     needs: lint
     # 45m job cap: real observed pytest+pre-commit durations run well under
     # this even on a saturated runner; a hung step now self-kills instead of

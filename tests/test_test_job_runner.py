@@ -1,7 +1,8 @@
-"""The Test job runs on GitHub's own machines and never shares path-bound caches with the own runners (#58)."""
+"""The Test job uses GitHub's machines only for a public caller and shares no path-bound cache (#58)."""
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 WORKFLOW = (
@@ -10,9 +11,36 @@ WORKFLOW = (
 JOBS = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
 
 
-def test_only_the_test_job_left_the_own_runners() -> None:
-    runners = {name: job["runs-on"] for name, job in JOBS.items()}
-    assert runners.pop("test") == "ubuntu-latest"
+def _test_job_runner(visibility: str | None) -> str:
+    """What GitHub makes of ``runs-on``: its ``&&`` and ``||`` return an operand, as in Python."""
+    expression = JOBS["test"]["runs-on"].removeprefix("${{").removesuffix("}}").strip()
+    for github, python in {
+        "github.event.repository.visibility": "visibility",
+        "&&": "and",
+        "||": "or",
+    }.items():
+        expression = expression.replace(github, python)
+    return eval(expression, {"__builtins__": {}}, {"visibility": visibility})  # noqa: S307
+
+
+@pytest.mark.parametrize(
+    ("visibility", "runner"),
+    [
+        ("public", "ubuntu-latest"),
+        ("private", "petrosa-org-runners"),
+        ("internal", "petrosa-org-runners"),
+        ("", "petrosa-org-runners"),
+        (None, "petrosa-org-runners"),
+    ],
+)
+def test_only_a_public_caller_uses_githubs_machines(
+    visibility: str | None, runner: str
+) -> None:
+    assert _test_job_runner(visibility) == runner
+
+
+def test_every_other_job_stays_on_the_own_runners() -> None:
+    runners = {name: job["runs-on"] for name, job in JOBS.items() if name != "test"}
     assert set(runners.values()) == {"petrosa-org-runners"}
 
 
