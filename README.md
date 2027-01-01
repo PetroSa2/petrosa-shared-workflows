@@ -2,7 +2,10 @@
 
 Reusable GitHub Actions workflows shared across Petrosa service repositories.
 
-All reusable workflow jobs run on the `petrosa-org-runners` ARC scale set.
+All reusable workflow jobs run on the `petrosa-org-runners` ARC scale set, except the `test` job of `ci-pipeline.yml`.
+That job runs on `ubuntu-latest` when the calling repository is public, so that the long tests do not hold up rollouts
+on the own runners. This is free for public repositories. For a private or internal caller, or when GitHub does not
+send the visibility, the job runs on `petrosa-org-runners`.
 
 ## Available Workflows
 

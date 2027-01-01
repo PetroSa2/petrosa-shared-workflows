@@ -164,7 +164,11 @@ jobs:
   # =============================================================================
   test:
     name: Test
-    runs-on: petrosa-org-runners
+    # GitHub's own machines (#58), only for a caller that is public: free there, and the three own runners stay free
+    # for rollouts. Private, internal or unknown stays on the own runners, so this job can never cost money.
+    # Do not test `private == false`: a missing value equals false too. The cache keys below carry
+    # runner.environment because .venv and the pre-commit environments hold absolute paths that differ.
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || 'petrosa-org-runners' }}
     needs: lint
     # 45m job cap: real observed pytest+pre-commit durations run well under
     # this even on a saturated runner; a hung step now self-kills instead of
@@ -201,9 +205,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .venv
-          key: ${{ runner.os }}-${{ runner.arch }}-python-${{ steps.setup-python.outputs.python-version }}-test-venv-${{ hashFiles('**/requirements*.txt', 'pyproject.toml', 'setup.py', 'setup.cfg') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-python-${{ steps.setup-python.outputs.python-version }}-${{ runner.environment }}-test-venv-${{ hashFiles('**/requirements*.txt', 'pyproject.toml', 'setup.py', 'setup.cfg') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-python-${{ steps.setup-python.outputs.python-version }}-test-venv-
+            ${{ runner.os }}-${{ runner.arch }}-python-${{ steps.setup-python.outputs.python-version }}-${{ runner.environment }}-test-venv-
 
       - name: Validate virtual environment
         id: venv-check
@@ -277,7 +281,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/pre-commit
-          key: ${{ runner.os }}-${{ runner.arch }}-pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
 
       - name: Install pre-commit
         shell: bash
